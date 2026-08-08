@@ -1,0 +1,111 @@
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cinemaseat-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Poridhi VM
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      vars.PORIDHI_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: ${{ vars.PORIDHI_PUBLIC_URL }}
+    env:
+      RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+      SSH_HOST: ${{ secrets.PORIDHI_HOST }}
+      SSH_USER: ${{ secrets.PORIDHI_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.PORIDHI_SSH_PRIVATE_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.PORIDHI_KNOWN_HOSTS }}
+      SSH_PORT: ${{ vars.PORIDHI_SSH_PORT || '22' }}
+      DEPLOY_ROOT: ${{ vars.PORIDHI_DEPLOY_PATH || '/opt/cinemaseat' }}
+      APP_PORT: ${{ vars.PORIDHI_APP_PORT || '8080' }}
+      PUBLIC_URL: ${{ vars.PORIDHI_PUBLIC_URL }}
+      PRODUCTION_ENV_FILE: ${{ secrets.PRODUCTION_ENV_FILE }}
+    steps:
+      - name: Validate deployment configuration
+        run: |
+          set -eu
+          test -n "$SSH_HOST"
+          test -n "$SSH_USER"
+          test -n "$SSH_PRIVATE_KEY"
+          test -n "$SSH_KNOWN_HOSTS"
+          test -n "$PRODUCTION_ENV_FILE"
+          test -n "$PUBLIC_URL"
+          case "$SSH_PORT" in (*[!0-9]*|'') exit 1;; esac
+          case "$APP_PORT" in (*[!0-9]*|'') exit 1;; esac
+          case "$DEPLOY_ROOT" in (/|*[[:space:]]*) exit 1;; (/*) ;; (*) exit 1;; esac
+          case "$RELEASE_SHA" in (*[!0-9a-f]*|'') exit 1;; esac
+
+      - name: Check out the CI-verified revision
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Prepare SSH and release bundle
+        run: |
+          set -eu
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          git archive --format=tar.gz --output release.tar.gz HEAD
+          umask 077
+          printf '%s\n' "$PRODUCTION_ENV_FILE" > production.env
+
+      - name: Upload and activate release
+        run: |
+          set -eu
+          RELEASE_DIR="$DEPLOY_ROOT/releases/$RELEASE_SHA"
+          SSH_TARGET="$SSH_USER@$SSH_HOST"
+          # Values used in the remote command are validated above and cannot contain whitespace.
+          # shellcheck disable=SC2029
+          ssh -i "$HOME/.ssh/id_ed25519" -p "$SSH_PORT" "$SSH_TARGET" "mkdir -p '$RELEASE_DIR'"
+          scp -i "$HOME/.ssh/id_ed25519" -P "$SSH_PORT" \
+            release.tar.gz production.env "$SSH_TARGET:$RELEASE_DIR/"
+          # shellcheck disable=SC2029
+          ssh -i "$HOME/.ssh/id_ed25519" -p "$SSH_PORT" "$SSH_TARGET" \
+            "set -eu; cd '$RELEASE_DIR'; tar -xzf release.tar.gz; mv production.env .env; chmod 600 .env; rm -f release.tar.gz; DEPLOY_ROOT='$DEPLOY_ROOT' RELEASE_SHA='$RELEASE_SHA' LOCAL_HEALTH_URL='http://127.0.0.1:$APP_PORT/health' PUBLIC_HEALTH_URL='${PUBLIC_URL%/}/health' sh scripts/deploy.sh"
+
+      - name: Verify public health from GitHub runner
+        run: |
+          set -u
+          HEALTH_URL="${PUBLIC_URL%/}/health"
+          healthy=false
+          for _ in $(seq 1 18); do
+            if curl --fail --silent --show-error --max-time 5 "$HEALTH_URL" >/dev/null; then
+              healthy=true
+              break
+            fi
+            sleep 5
+          done
+          if [ "$healthy" != true ]; then
+            SSH_TARGET="$SSH_USER@$SSH_HOST"
+            ssh -i "$HOME/.ssh/id_ed25519" -p "$SSH_PORT" "$SSH_TARGET" \
+              "DEPLOY_ROOT='$DEPLOY_ROOT' LOCAL_HEALTH_URL='http://127.0.0.1:$APP_PORT/health' sh '$DEPLOY_ROOT/current/scripts/rollback.sh'" || true
+            echo "Public health verification failed; rollback was requested." >&2
+            exit 1
+          fi
+
+      - name: Record deployment summary
+        run: |
+          {
+            echo "## CinemaSeat deployment"
+            echo "- Revision: \`$RELEASE_SHA\`"
+            echo "- Public URL: $PUBLIC_URL"
+            echo "- Health check: passed from the GitHub-hosted runner"
+          } >> "$GITHUB_STEP_SUMMARY"

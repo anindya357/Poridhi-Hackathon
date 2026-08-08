@@ -1,0 +1,91 @@
+name: cinemaseat-quality
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cinemaseat_test
+      POSTGRES_USER: cinemaseat
+      POSTGRES_PASSWORD: cinemaseat
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cinemaseat -d cinemaseat_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  gateway:
+    image: asifmahmoud414/mock-gateway:latest
+    environment:
+      GATEWAY_SECRET: z2p-2026-secret
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:9000/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    command:
+      [
+        "redis-server",
+        "--save",
+        "",
+        "--appendonly",
+        "no",
+        "--maxmemory",
+        "64mb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+      ]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  backend-tests:
+    build:
+      context: ./backend
+      target: test
+    environment:
+      APP_ENV: test
+      DATABASE_URL: postgresql+asyncpg://cinemaseat:cinemaseat@postgres:5432/cinemaseat_test
+      REDIS_URL: redis://redis:6379/0
+      CACHE_ENABLED: "true"
+      GATEWAY_URL: http://gateway:9000
+      GATEWAY_MOCK_MODE: deterministic
+      GATEWAY_SECRET: z2p-2026-secret
+      PAYMENT_CALLBACK_URL: http://backend-tests:8000/api/v1/payments/callback
+      HOLD_TTL_SECONDS: 120
+      OTP_RESEND_COOLDOWN_SECONDS: 30
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gateway:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - >-
+        python -m scripts.bootstrap &&
+        python -m ruff check app tests scripts &&
+        python -m ruff format --check app tests scripts &&
+        python -m mypy app &&
+        python -m pytest tests -q -ra &&
+        alembic check
+
+  frontend-tests:
+    build:
+      context: ./frontend
+      target: test
+    command: ["npm", "run", "check"]

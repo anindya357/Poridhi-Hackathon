@@ -1,0 +1,1 @@
+"""OTP gateway integration domain."""
