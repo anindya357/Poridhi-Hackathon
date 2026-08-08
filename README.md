@@ -24,15 +24,39 @@ quality gates.
 
 ```mermaid
 flowchart LR
-    Browser[Browser] -->|one public origin| Nginx[Nginx]
-    Nginx -->|static application| Frontend[React frontend]
-    Nginx -->|/api and /health| API[FastAPI backend]
-    API -->|catalog and seat-map cache| Redis[(Redis)]
-    API -->|authoritative transactions| Postgres[(PostgreSQL)]
-    API -->|OTP send and verify| Gateway[OTP/payment gateway]
-    Worker[Background worker] -->|claim jobs and expire holds| Postgres
-    Worker -->|charge and refund| Gateway
-    Gateway -->|signed payment callback| API
+    User([Cinema customer])
+
+    subgraph Public[Public entry point]
+        Nginx[Nginx reverse proxy<br/>port 8080]
+    end
+
+    subgraph App[CinemaSeat application]
+        Frontend[React + TypeScript SPA<br/>static Nginx container]
+        API[FastAPI modular monolith<br/>catalog, showtimes, bookings,<br/>OTP, payments, health]
+        Worker[Background worker<br/>job polling, retries,<br/>hold cleanup]
+    end
+
+    subgraph Data[Data services]
+        Postgres[(PostgreSQL<br/>authoritative state)]
+        Redis[(Redis<br/>read-through cache)]
+    end
+
+    subgraph External[External integration]
+        Gateway[OTP and payment gateway<br/>send, verify, charge, refund]
+    end
+
+    User -->|HTTP| Nginx
+    Nginx -->|/| Frontend
+    Nginx -->|/api/* and /health| API
+    Frontend -->|relative /api/v1 requests| Nginx
+    API -->|SQLAlchemy transactions| Postgres
+    API <-->|catalog and seat-map cache| Redis
+    API -->|synchronous OTP send and verify| Gateway
+    Worker -->|claim durable jobs with<br/>FOR UPDATE SKIP LOCKED| Postgres
+    Worker -->|expire abandoned holds| Postgres
+    Worker -->|invalidate changed seat maps| Redis
+    Worker -->|asynchronous charge and refund| Gateway
+    Gateway -->|authenticated, idempotent<br/>payment callback| API
 ```
 
 PostgreSQL is the system of record. Seat holds use one conditional database update, so concurrent
@@ -375,6 +399,195 @@ are timezone-aware ISO 8601 values. Errors use the standard envelope
 Request/response bodies, status codes, state values, callback authentication, caching semantics,
 and the complete error contract are documented in
 [`backend/API_CONTRACT.md`](backend/API_CONTRACT.md).
+
+## Booking sequence diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Customer
+    participant UI as React frontend
+    participant Proxy as Nginx
+    participant API as FastAPI
+    participant Cache as Redis
+    participant DB as PostgreSQL
+    participant Worker as Job worker
+    participant Gateway as OTP/payment gateway
+
+    User->>UI: Browse movies and showtimes
+    UI->>Proxy: GET movies, showtimes, and seats
+    Proxy->>API: Forward API requests
+    API->>Cache: Read cached response
+    alt Cache hit
+        Cache-->>API: Cached catalog or seat map
+    else Cache miss or Redis unavailable
+        API->>DB: Query authoritative data
+        DB-->>API: Catalog, prices, and seat state
+        API->>Cache: Store response with TTL if available
+    end
+    API-->>UI: Movies, showtimes, and seats
+
+    User->>UI: Select one seat
+    UI->>Proxy: POST /showtimes/{id}/holds
+    Proxy->>API: Forward hold request
+    API->>DB: Conditional UPDATE and INSERT booking in one transaction
+    alt This request wins
+        DB-->>API: Commit HELD seat and booking
+        API->>Cache: Invalidate seat map
+        API-->>UI: 201 booking, amount, and expiry
+    else Another request won first
+        DB-->>API: No row claimed
+        API-->>UI: 409 SEAT_UNAVAILABLE
+    end
+
+    User->>UI: Submit phone number
+    UI->>Proxy: POST /bookings/{id}/otp/send
+    Proxy->>API: Forward OTP request
+    API->>DB: Validate hold and save challenge
+    API->>Gateway: POST /otp/send
+    Gateway-->>API: Accepted
+    API->>DB: Mark challenge SENT
+    API-->>UI: 202 accepted
+
+    User->>UI: Submit OTP code
+    UI->>Proxy: POST /bookings/{id}/otp/verify
+    Proxy->>API: Forward verification
+    API->>DB: Validate hold and challenge
+    API->>Gateway: POST /otp/verify
+    alt OTP valid and hold active
+        Gateway-->>API: verified=true
+        API->>DB: Set booking OTP_VERIFIED
+        API-->>UI: 200 OTP_VERIFIED
+    else Invalid OTP, timeout, or expired hold
+        Gateway-->>API: Error
+        API-->>UI: Controlled error response
+    end
+
+    User->>UI: Pay
+    UI->>Proxy: POST /bookings/{id}/pay
+    Proxy->>API: Forward payment request
+    API->>DB: Validate booking, read DB price, create attempt and CHARGE job
+    DB-->>API: Commit PAYMENT_PENDING
+    API-->>UI: 202 PAYMENT_PENDING
+
+    Worker->>DB: Claim CHARGE with FOR UPDATE SKIP LOCKED
+    DB-->>Worker: Leased durable job
+    Worker->>Gateway: POST /charge with callback URL
+
+    par Charge response
+        Gateway-->>Worker: PENDING and payment_id
+        Worker->>DB: Persist payment_id and complete job
+    and Asynchronous callback
+        Gateway->>Proxy: POST /api/v1/payments/callback
+        Proxy->>API: Forward authenticated callback
+        API->>DB: Deduplicate event_id and lock booking/seat
+        alt Duplicate event
+            API-->>Gateway: 200 duplicate, no side effects
+        else Payment failed
+            API->>DB: Set PAYMENT_FAILED
+            API-->>Gateway: 200 received
+        else Success with valid owned hold
+            API->>DB: Set seat BOOKED and booking CONFIRMED
+            API->>Cache: Invalidate seat map
+            API-->>Gateway: 200 received
+        else Late success after hold loss or expiry
+            API->>DB: Set REFUND_PENDING and enqueue REFUND
+            API-->>Gateway: 200 received
+            Worker->>DB: Claim REFUND job
+            Worker->>Gateway: POST /refund
+            Gateway-->>Worker: Refund result
+            Worker->>DB: Set REFUNDED
+        end
+    end
+
+    loop Poll every 1-2 seconds after pay
+        UI->>Proxy: GET /bookings/{id}
+        Proxy->>API: Forward status request
+        API->>DB: Apply lazy expiry and read status
+        API-->>UI: Current booking state
+    end
+
+    UI-->>User: Confirmation, failure, expiry, or refund status
+```
+
+## Data flow diagram
+
+```mermaid
+flowchart TB
+    Customer[Customer / browser]
+    Gateway[OTP and payment gateway]
+
+    P1((1. Browse catalog<br/>and seat map))
+    P2((2. Atomically<br/>hold seat))
+    P3((3. Send and<br/>verify OTP))
+    P4((4. Initiate<br/>payment))
+    P5((5. Process charge<br/>or refund job))
+    P6((6. Process payment<br/>callback))
+    P7((7. Poll booking<br/>and payment status))
+    P8((8. Expire<br/>abandoned holds))
+
+    D1[(D1 Catalog<br/>movies, theatres,<br/>screens, seats)]
+    D2[(D2 Inventory<br/>showtimes, show_seats)]
+    D3[(D3 Booking and OTP<br/>bookings, otp_challenges)]
+    D4[(D4 Payment ledger<br/>payment_attempts,<br/>payment_events)]
+    D5[(D5 Durable queue<br/>jobs)]
+    D6[(D6 Redis read cache<br/>catalog and seat maps)]
+
+    Customer -->|movie, showtime, and seat queries| P1
+    P1 <-->|cached responses| D6
+    P1 <-->|catalog data| D1
+    P1 <-->|showtimes, prices, and seat state| D2
+    P1 -->|catalog and seat map| Customer
+
+    Customer -->|showtime_id and seat_id| P2
+    P2 -->|conditional ownership update| D2
+    P2 -->|new HELD booking| D3
+    P2 -->|seat-map invalidation| D6
+    P2 -->|201 hold or 409 conflict| Customer
+
+    Customer -->|phone and OTP code| P3
+    P3 <-->|booking and challenge state| D3
+    P3 <-->|owned hold validation| D2
+    P3 <-->|OTP send and verify| Gateway
+    P3 -->|OTP result| Customer
+
+    Customer -->|pay booking_id| P4
+    P4 <-->|OTP_VERIFIED booking| D3
+    P4 <-->|authoritative price and hold| D2
+    P4 -->|payment attempt| D4
+    P4 -->|CHARGE job| D5
+    P4 -->|202 PAYMENT_PENDING| Customer
+
+    D5 -->|leased CHARGE or REFUND job| P5
+    D4 -->|payment data| P5
+    P5 <-->|charge, refund, or error| Gateway
+    P5 -->|payment status and payment_id| D4
+    P5 -->|completion or retry metadata| D5
+    P5 -->|REFUNDED booking state| D3
+
+    Gateway -->|authenticated callback event| P6
+    P6 -->|deduplicated event and attempt update| D4
+    P6 -->|booking state transition| D3
+    P6 -->|confirm seat only for valid owner| D2
+    P6 -->|late-success REFUND job| D5
+    P6 -->|seat-map invalidation| D6
+    P6 -->|200 received or duplicate| Gateway
+
+    Customer -->|status query| P7
+    P7 <-->|booking status| D3
+    P7 <-->|payment status| D4
+    P7 <-->|job progress| D5
+    P7 -->|current state| Customer
+
+    P8 -->|release expired HELD seats only| D2
+    P8 -->|mark nonterminal bookings EXPIRED| D3
+    P8 -->|invalidate affected seat maps| D6
+```
+
+Detailed standalone versions remain available in
+[the `docs` directory](docs/): [system architecture](docs/SYSTEM_ARCHITECTURE.md),
+[booking sequence](docs/BOOKING_SEQUENCE_DIAGRAM.md), and
+[data flow](docs/DATA_FLOW_DIAGRAM.md).
 
 ## Documentation still planned
 
