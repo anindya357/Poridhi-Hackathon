@@ -368,7 +368,7 @@ Goal: prove reproducibility and expose a stable public demo.
 
 Exit checks:
 
-- [ ] CI is green on the submitted commit.
+- [x] CI is green on the submitted commit.
 - [ ] The public URL works from a non-development machine/network.
 - [x] A deployment is not marked successful unless the health check passes.
 
