@@ -16,6 +16,8 @@ concurrency:
 jobs:
   deploy:
     name: Deploy to Poridhi VM
+    # This gate must be an organization/repository variable. Environment-level variables are not
+    # available yet when GitHub evaluates a job-level condition.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       vars.PORIDHI_DEPLOY_ENABLED == 'true'

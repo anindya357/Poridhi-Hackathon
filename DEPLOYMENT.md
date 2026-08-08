@@ -30,13 +30,18 @@ secrets:
 - `PRODUCTION_ENV_FILE`: complete production `.env` contents. Start from `.env.example`, set a
   strong unique `POSTGRES_PASSWORD` and `GATEWAY_SECRET`, and set `APP_PORT` to the exposed port.
 
-Add these GitHub Actions variables:
+Under **Settings → Secrets and variables → Actions → Variables**, add these as **repository
+variables** (not `production` environment variables and not secrets):
 
 - `PORIDHI_DEPLOY_ENABLED=true` enables CD after the first manual VM check.
 - `PORIDHI_PUBLIC_URL`, for example `http://demo.example.com`.
 - `PORIDHI_SSH_PORT` (default `22`).
 - `PORIDHI_DEPLOY_PATH` (default `/opt/cinemaseat`).
 - `PORIDHI_APP_PORT` (default `8080`); it must match `APP_PORT` in `PRODUCTION_ENV_FILE`.
+
+The enable flag must be repository-scoped because GitHub evaluates the Deploy job's `if` condition
+before it loads variables from the `production` environment. Its value must be lowercase `true`
+without quotes.
 
 No `.env`, SSH key, or production secret belongs in Git. `.gitignore` excludes common environment
 and private-key filenames, and the deployment bundle is generated from tracked files only.
@@ -51,6 +56,10 @@ The deployment keeps versioned releases under `/opt/cinemaseat/releases/<commit>
 Compose, pulls runtime images, builds application images, starts the stack, and checks `/health`
 locally and through the public URL. GitHub performs a second public check from its own runner. A
 failed check fails the deployment and requests rollback to the preceding healthy release.
+
+If CI passes but Deploy is shown as `skipped`, confirm that `PORIDHI_DEPLOY_ENABLED` is a
+repository variable with the exact value `true`, then run the CI workflow on `main` again. A
+previously skipped Deploy run is not automatically retriggered when a variable changes.
 
 ## 4. Manual verification
 

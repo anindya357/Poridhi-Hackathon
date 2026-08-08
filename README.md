@@ -329,10 +329,11 @@ Deployment summary:
 
 1. Provision an Ubuntu/Debian Poridhi VM with
    [`scripts/provision-poridhi-vm.sh`](scripts/provision-poridhi-vm.sh).
-2. Create the protected GitHub `production` environment and configure the SSH, known-host,
-   production `.env`, deployment-path, application-port, and public-URL values listed in
-   [`DEPLOYMENT.md`](DEPLOYMENT.md).
-3. Set `PORIDHI_DEPLOY_ENABLED=true`. A successful CI run on `main` then deploys its exact commit.
+2. Create the protected GitHub `production` environment for SSH and production `.env` secrets.
+   Add deployment paths, ports, public URL, and the enable flag as repository-level Actions
+   variables, as detailed in [`DEPLOYMENT.md`](DEPLOYMENT.md).
+3. Set the repository variable `PORIDHI_DEPLOY_ENABLED=true`. A successful CI run on `main` then
+   deploys its exact commit.
 4. The deployment is successful only after local and public `/health` checks pass. Failure requests
    rollback to the preceding healthy release using [`scripts/rollback.sh`](scripts/rollback.sh).
 
