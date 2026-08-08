@@ -20,9 +20,66 @@ quality gates.
 - Docker Compose and Nginx
 - GitHub Actions
 
-## Run the complete stack
+## Architecture overview
 
-From a clean clone, copy `.env.example` to `.env` if you need custom values, then run:
+```mermaid
+flowchart LR
+    Browser[Browser] -->|one public origin| Nginx[Nginx]
+    Nginx -->|static application| Frontend[React frontend]
+    Nginx -->|/api and /health| API[FastAPI backend]
+    API -->|catalog and seat-map cache| Redis[(Redis)]
+    API -->|authoritative transactions| Postgres[(PostgreSQL)]
+    API -->|OTP send and verify| Gateway[OTP/payment gateway]
+    Worker[Background worker] -->|claim jobs and expire holds| Postgres
+    Worker -->|charge and refund| Gateway
+    Gateway -->|signed payment callback| API
+```
+
+PostgreSQL is the system of record. Seat holds use one conditional database update, so concurrent
+buyers cannot oversell a seat. Redis only accelerates read-heavy catalog and seat-map requests and
+fails open to PostgreSQL. Payment initiation stores a durable job before returning; the worker
+performs gateway calls and retries independently. Gateway callbacks are authenticated and
+idempotent, including late-success refund handling.
+
+The complete component, state, and failure-mode design is in
+[`CINEMASEAT_END_TO_END_DESIGN.md`](CINEMASEAT_END_TO_END_DESIGN.md), with implementation choices
+recorded in [`DECISIONS.md`](DECISIONS.md).
+
+## Local setup
+
+Prerequisites:
+
+- Git.
+- Docker Desktop, or Docker Engine with the Compose v2 plugin.
+- Available local ports `8080`, `5433`, `6379`, and `9000`.
+
+From a clean machine:
+
+```bash
+git clone https://github.com/anindya357/CinemaSeat-Project.git
+cd CinemaSeat-Project
+cp .env.example .env  # Optional for local overrides
+docker compose up -d --build
+docker compose ps
+curl --fail http://localhost:8080/health
+```
+
+On PowerShell, use `Copy-Item .env.example .env` instead of `cp`. Open
+`http://localhost:8080`; the deterministic local gateway accepts OTP `123456`. Migrations and
+idempotent seed data run automatically before the API starts.
+
+Stop the stack with:
+
+```bash
+docker compose down
+```
+
+PostgreSQL data survives a normal shutdown. Use `docker compose down --volumes` only when you
+intentionally want to delete local database data.
+
+### Complete-stack operations
+
+For subsequent foreground starts, run:
 
 ```bash
 docker compose up --build
@@ -79,11 +136,11 @@ Copy `.env.example` to `.env` and adjust values when necessary. The checked-in d
 ### Infrastructure for host development
 
 ```bash
-docker compose up -d postgres gateway
+docker compose up -d postgres redis gateway
 ```
 
-This starts PostgreSQL on host port `5433` and the supplied mock gateway on port `9000`.
-PostgreSQL still listens on `5432` inside the Compose network.
+This starts PostgreSQL on host port `5433`, Redis on `6379`, and the supplied mock gateway on
+`9000`. PostgreSQL still listens on `5432` inside the Compose network.
 
 ### Backend
 
@@ -227,11 +284,37 @@ cd ../frontend
 npm run check
 ```
 
-## CI and deployment
+## Continuous integration
 
 GitHub Actions runs backend linting, type checks, unit tests, PostgreSQL/Redis integration tests,
 Alembic drift detection, frontend lint/type/test/build checks, and a complete Compose image build
 for every push and pull request. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+## Version control and repository hygiene
+
+The project is version-controlled in the
+[`anindya357/CinemaSeat-Project`](https://github.com/anindya357/CinemaSeat-Project) Git repository.
+The local `main` branch tracks `origin/main`, and CI validates pushes and pull requests.
+
+- `.gitignore` excludes `.env*` except `.env.example`, private-key formats, virtual environments,
+  dependency directories, caches, logs, coverage, and generated builds.
+- `.gitattributes` preserves Linux-compatible line endings for shell scripts, workflows,
+  Dockerfiles, and Python files.
+- Production configuration is injected from GitHub secrets and is never added to release archives
+  from the working tree; deployment archives contain tracked files only.
+- Feature work should use a branch and pull request, with CI required before merge. Configure a
+  GitHub `main` branch protection rule requiring the `Backend checks`, `Frontend checks`, and
+  `Build Compose stack` jobs to enforce this at the hosting layer.
+
+Useful checks before committing:
+
+```bash
+git status --short
+git diff --check
+git check-ignore -v .env frontend/node_modules backend/.venv
+```
+
+## Deployment guide
 
 After CI succeeds on `main`, [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) can
 deploy that exact verified commit to a Poridhi VM. CD remains safely disabled until the repository
@@ -241,6 +324,17 @@ GitHub-hosted runner, and rolls back when verification fails.
 
 Deployment setup, required secrets, public verification, and the rollback procedure are documented
 in [`DEPLOYMENT.md`](DEPLOYMENT.md).
+
+Deployment summary:
+
+1. Provision an Ubuntu/Debian Poridhi VM with
+   [`scripts/provision-poridhi-vm.sh`](scripts/provision-poridhi-vm.sh).
+2. Create the protected GitHub `production` environment and configure the SSH, known-host,
+   production `.env`, deployment-path, application-port, and public-URL values listed in
+   [`DEPLOYMENT.md`](DEPLOYMENT.md).
+3. Set `PORIDHI_DEPLOY_ENABLED=true`. A successful CI run on `main` then deploys its exact commit.
+4. The deployment is successful only after local and public `/health` checks pass. Failure requests
+   rollback to the preceding healthy release using [`scripts/rollback.sh`](scripts/rollback.sh).
 
 **Public demo:** pending Poridhi VM credentials, DNS/IP, and GitHub production-environment
 configuration. Replace this line with the deployed URL after the first verified deployment.
@@ -257,11 +351,30 @@ configuration. Replace this line with the deployed URL after the first verified 
   breaking Vite major upgrade, so it is deferred instead of being force-applied. Node dependencies
   are not copied into the production Nginx image.
 
-## API contract
+## API documentation
 
-The initial routes, state values, response conventions, and error envelope are documented in [`backend/API_CONTRACT.md`](backend/API_CONTRACT.md).
+All domain endpoints use JSON under `/api/v1`. Money values are integer minor units and timestamps
+are timezone-aware ISO 8601 values. Errors use the standard envelope
+`{"error":{"code":"...","message":"...","details":{}}}`.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Fast health check independent of Redis and the gateway |
+| `GET` | `/api/v1/movies` | List movies |
+| `GET` | `/api/v1/movies/{movie_id}/showtimes` | List a movie's future showtimes |
+| `GET` | `/api/v1/showtimes/{showtime_id}/seats` | Read prices and logical seat availability |
+| `POST` | `/api/v1/showtimes/{showtime_id}/holds` | Atomically hold one seat |
+| `GET` | `/api/v1/bookings/{booking_id}` | Poll booking state |
+| `POST` | `/api/v1/bookings/{booking_id}/otp/send` | Send an OTP challenge |
+| `POST` | `/api/v1/bookings/{booking_id}/otp/verify` | Verify the active OTP challenge |
+| `POST` | `/api/v1/bookings/{booking_id}/pay` | Enqueue asynchronous payment |
+| `GET` | `/api/v1/bookings/{booking_id}/payment` | Inspect payment/job progress |
+| `POST` | `/api/v1/payments/callback` | Receive an authenticated, idempotent gateway event |
+
+Request/response bodies, status codes, state values, callback authentication, caching semantics,
+and the complete error contract are documented in
+[`backend/API_CONTRACT.md`](backend/API_CONTRACT.md).
 
 ## Documentation still planned
 
-- Architecture and state diagrams.
 - Public deployed URL after Poridhi infrastructure access is configured.
